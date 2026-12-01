@@ -20,7 +20,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const today = () => new Date().toLocaleDateString('en-CA', {timeZone: 'Africa/Gaborone'});
 const ST = {incomplete:['Incomplete','bg-slate-200 text-slate-700'], in_progress:['In progress','bg-blue-100 text-blue-700'],
   complete:['Complete','bg-green-100 text-green-700'], completed_late:['Completed late','bg-amber-100 text-amber-800']};
-let S = {me:null, people:[], cats:[], rel:[], tasks:[], asg:[], notifs:[], prog:{}, notes:{}, open:null};
+let S = {tab:'mine', fEmp:'', fProj:'', projects:[], pm:[], ws:[], me:null, people:[], cats:[], rel:[], tasks:[], asg:[], notifs:[], prog:{}, notes:{}, open:null};
 const who = id => (S.people.find(p => p.id === id) || {}).full_name || 'Unknown';
 const box = (t, c = 'bg-white') => `<div class="${c} rounded-lg border p-4 mb-3">${t}</div>`;
 const logoutBtn = () => `<button data-act="logout" class="text-sm underline">Log out</button>`;
@@ -33,15 +33,16 @@ async function load() {
   if (!me || !me.active) { app.innerHTML = box('No active profile for this login. Ask HR or the CEO.') + logoutBtn(); return; }
   S.me = me;
   if (me.role === 'developer') return devView();
-  const [p, c, r, t, a, n, pr] = await Promise.all([
+  const [p, c, r, t, a, n, pr, pj, pm, ws] = await Promise.all([
     sb.from('profiles').select('id,full_name,role,job_title').eq('active', true),
     sb.from('categories').select('*').order('name'),
     sb.from('reports_to').select('*'),
     sb.from('task_overview').select('*').order('due_date'),
     sb.from('task_assignees').select('*'),
     sb.from('notifications').select('*').eq('read', false).order('created_at', {ascending: false}),
-    sb.rpc('my_week_progress')]);
-  Object.assign(S, {people: p.data || [], cats: c.data || [], rel: r.data || [], tasks: t.data || [],
+    sb.rpc('my_week_progress'), sb.from('projects').select('*'),
+    sb.from('project_members').select('*'), sb.from('weekly_task_stats').select('*')]);
+  Object.assign(S, {people: (p.data || []).filter(u => u.role !== 'developer'), projects: pj.data || [], pm: pm.data || [], ws: ws.data || [], cats: c.data || [], rel: r.data || [], tasks: t.data || [],
     asg: a.data || [], notifs: n.data || [], prog: (pr.data && pr.data[0]) || {}});
   render();
 }
@@ -70,10 +71,11 @@ function render() {
   ${S.notifs.map(n => box(`${esc(n.message)} <button data-act="dismiss" data-id="${n.id}" class="ml-2 underline text-sm">Dismiss</button>`, 'bg-blue-50 text-blue-800')).join('')}
   ${box(`<div class="flex justify-between text-sm mb-1"><span>This week's progress</span><span>${S.prog.n_done || 0}/${S.prog.n_total || 0} done · ${pct}%</span></div>
     <div class="h-3 bg-slate-200 rounded"><div class="h-3 bg-green-500 rounded" style="width:${pct}%"></div></div>`)}
-  <div class="flex justify-between items-center mb-2"><h2 class="font-semibold">My tasks</h2>
+  ${tabs()}${S.tab === 'team' ? teamView() : S.tab === 'stats' ? statsView() : S.tab === 'proj' ? projView() : ''}
+  <div class="${S.tab === 'mine' ? '' : 'hidden'}"><div class="flex justify-between items-center mb-2"><h2 class="font-semibold">My tasks</h2>
     <button data-act="newtask" class="bg-indigo-600 text-white text-sm rounded px-3 py-1">+ New task</button></div>
   <div id="form"></div>
-  ${mine.length ? mine.map(t => card(t, S.asg.find(a => a.task_id === t.id && a.user_id === m.id))).join('') : box('No tasks yet.')}`;
+  ${mine.length ? mine.map(t => card(t, S.asg.find(a => a.task_id === t.id && a.user_id === m.id))).join('') : box('No tasks yet.')}</div>`;
 }
 
 function card(t, row) {
@@ -108,6 +110,7 @@ function formHtml() {
     <input id="t-title" placeholder="Title" class="w-full border rounded p-2 mb-2">
     <textarea id="t-desc" placeholder="Description (optional)" class="w-full border rounded p-2 mb-2"></textarea>
     <label class="text-sm">Due date <input id="t-due" type="date" min="${today()}" class="border rounded p-1 ml-1"></label>
+    <label class="text-sm block mt-2">Project (optional) <select id="t-proj" class="border rounded p-1 ml-1"><option value="">None</option>${S.projects.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></label>
     <p class="text-sm mt-2 font-medium">Categories (pick at least one)</p>
     <div class="flex flex-wrap gap-3 text-sm">${S.cats.map(c => `<label><input type="checkbox" name="cat" value="${c.id}"> ${esc(c.name)}</label>`).join('')}</div>
     <p class="text-sm mt-2 font-medium">Assign to / share with</p>
@@ -117,6 +120,69 @@ function formHtml() {
     <button data-act="cancel" class="mt-3 ml-2 text-sm underline">Cancel</button>`);
 }
 
+
+const isSup = () => ['ceo', 'manager'].includes(S.me.role);
+const flt = t => (!S.fEmp || (t.assignee_ids || []).includes(S.fEmp)) && (!S.fProj || t.project_id === S.fProj);
+const pname = id => (S.projects.find(p => p.id === id) || {}).name || '';
+const done = t => /^complete/.test(t.status);
+const tabs = () => `<div class="flex gap-2 mb-4 border-b">${[['mine', 'My tasks'], ...(isSup() ? [['team', 'Team'], ['stats', 'Analytics']] : []), ['proj', 'Projects']]
+  .map(([k, l]) => `<button data-act="tab" data-id="${k}" class="px-3 py-2 text-sm ${S.tab === k ? 'border-b-2 border-indigo-600 font-semibold' : 'text-slate-500'}">${l}</button>`).join('')}</div>`;
+const filters = () => `<div class="flex flex-wrap gap-2 mb-3 text-sm">
+  <select id="f-emp" class="border rounded p-1"><option value="">All employees</option>${S.people.map(u => `<option value="${u.id}" ${S.fEmp === u.id ? 'selected' : ''}>${esc(u.full_name)}</option>`).join('')}</select>
+  <select id="f-proj" class="border rounded p-1"><option value="">All projects</option>${S.projects.map(p => `<option value="${p.id}" ${S.fProj === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>`;
+const row = t => { const [l, c] = ST[t.status], o = t.is_overdue;
+  return `<div class="rounded-lg border p-3 mb-2 ${o ? 'bg-red-50 border-red-400' : 'bg-white'}">
+  <div class="flex justify-between gap-2"><b>${esc(t.title)}</b><span class="text-xs rounded px-2 py-1 ${c}">${l}</span></div>
+  <p class="text-sm ${o ? 'text-red-700 font-semibold' : 'text-slate-500'}">Due ${t.due_date}${o ? ' — OVERDUE' : ''}${t.is_long_term ? ' · Long-term' : ''}${t.project_id ? ' · ' + esc(pname(t.project_id)) : ''}</p>
+  <p class="text-sm text-slate-500">${S.asg.filter(a => a.task_id === t.id).map(a => esc(who(a.user_id)) + (a.status === 'done' ? ' ✓' : '')).join(', ')}
+  <button data-act="notes" data-id="${t.id}" class="ml-2 underline">Notes</button></p><div id="x-${t.id}">${S.open === t.id ? notesHtml(t.id) : ''}</div></div>`; };
+
+function teamView() {
+  const ts = S.tasks.filter(flt), od = ts.filter(t => t.is_overdue && !(t.assignee_ids || []).includes(S.me.id));
+  return filters() + (od.length ? box(`<b>${od.length} overdue task${od.length > 1 ? 's' : ''} in your team</b>`, 'bg-red-100 text-red-800 border-red-400') : '')
+    + (ts.map(t => row(t)).join('') || box('No tasks match.'));
+}
+
+const SC = {incomplete: 'bg-slate-400', in_progress: 'bg-blue-500', complete: 'bg-green-500', completed_late: 'bg-amber-500'};
+function statsData() {
+  const ts = S.tasks.filter(flt), weeks = {};
+  S.ws.filter(r => (!S.fEmp || (r.assignee_ids || []).includes(S.fEmp)) && (!S.fProj || r.project_id === S.fProj))
+    .forEach(r => { (weeks[r.week_start] ||= {incomplete: 0, in_progress: 0, complete: 0, completed_late: 0})[r.status]++; });
+  return {ts, weeks};
+}
+function statsView() {
+  const {ts, weeks} = statsData(), K = Object.keys(ST), wk = Object.keys(weeks).sort().reverse().slice(0, 12);
+  const cat = S.cats.map(c => ({n: c.name, d: ts.filter(t => (t.category_ids || []).includes(c.id) && done(t)).length})).filter(x => x.d).sort((a, b) => b.d - a.d);
+  const mx = Math.max(1, ...cat.map(x => x.d));
+  return filters() + `<div class="flex gap-2 mb-3 flex-wrap">
+    <button data-act="csv" class="text-sm border rounded px-3 py-1">Export tasks (CSV)</button>
+    <button data-act="csvw" class="text-sm border rounded px-3 py-1">Export weekly (CSV)</button>
+    <button onclick="print()" class="text-sm border rounded px-3 py-1">Print / save as PDF</button></div>
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-2">${K.map(k => box(`<div class="text-2xl font-bold">${ts.filter(t => t.status === k).length}</div><div class="text-sm">${ST[k][0]}</div>`)).join('')}</div>
+  ${box(`<h3 class="font-semibold mb-1">By week</h3><p class="text-xs mb-2 flex gap-3">${K.map(k => `<span><span class="inline-block w-3 h-3 ${SC[k]}"></span> ${ST[k][0]}</span>`).join('')}</p>`
+    + (wk.map(w => { const d = weeks[w], n = K.reduce((x, k) => x + d[k], 0);
+      return `<div class="mb-2 text-sm"><div class="flex justify-between"><span>Week of ${w}</span><span class="text-slate-500">${K.map(k => d[k]).join(' / ')}</span></div>
+        <div class="flex h-4 rounded overflow-hidden bg-slate-100">${K.map(k => `<div class="${SC[k]}" style="width:${100 * d[k] / n}%"></div>`).join('')}</div></div>`; }).join('') || 'No data yet.'))}
+  ${box(`<h3 class="font-semibold mb-2">Completed tasks by category</h3>` + (cat.map(x => `<div class="flex items-center gap-2 text-sm mb-1"><span class="w-24">${esc(x.n)}</span><div class="h-3 bg-indigo-500 rounded" style="width:${100 * x.d / mx}%"></div><span>${x.d}</span></div>`).join('') || 'No completed tasks yet.'))}`;
+}
+
+function projView() {
+  const mem = id => S.pm.filter(m => m.project_id === id).map(m => m.user_id);
+  return (isSup() ? `<div class="mb-3"><button data-act="newproj" class="bg-indigo-600 text-white text-sm rounded px-3 py-1">+ New project</button><div id="pform"></div></div>` : '')
+    + (S.projects.map(p => { const ts = S.tasks.filter(t => t.project_id === p.id), dn = ts.filter(done).length, pc = ts.length ? Math.round(100 * dn / ts.length) : 0;
+      return box(`<div class="flex justify-between"><b>${esc(p.name)}</b><span class="text-sm">${dn}/${ts.length} tasks · ${pc}%</span></div>
+        <div class="h-2 bg-slate-200 rounded my-1"><div class="h-2 bg-green-500 rounded" style="width:${pc}%"></div></div>
+        <p class="text-sm text-slate-500">${esc(p.description || '')}</p><p class="text-sm">Team: ${mem(p.id).map(id => esc(who(id))).join(', ')}</p>
+        ${p.created_by === S.me.id || S.me.role === 'ceo' ? `<div class="flex gap-2 mt-2 text-sm"><select id="pm-${p.id}" class="border rounded p-1">${S.people.filter(u => !mem(p.id).includes(u.id)).map(u => `<option value="${u.id}">${esc(u.full_name)}</option>`).join('')}</select><button data-act="addmem" data-id="${p.id}" class="border rounded px-2">Add member</button></div>` : ''}
+        <div class="mt-2">${ts.map(t => row(t)).join('')}</div>`); }).join('') || box('No projects yet.'));
+}
+
+function dl(rows, name) {
+  const q = v => { v = String(v ?? ''); if (/^[=+\-@]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + rows.map(r => r.map(q).join(',')).join('\n')], {type: 'text/csv'}));
+  a.download = name; a.click();
+}
 const checked = n => [...document.querySelectorAll(`input[name=${n}]:checked`)].map(e => e.value);
 async function ok(p) { const {error} = await p; if (error) alert(error.message); return !error; }
 async function loadNotes(id) {
@@ -139,7 +205,7 @@ app.addEventListener('click', async e => {
     const title = $('t-title').value.trim(); if (!title) return alert('Title is required');
     const a = [...($('t-me').checked ? [S.me.id] : []), ...checked('who')];
     if (await ok(sb.rpc('create_task', {p_title: title, p_description: $('t-desc').value, p_due: $('t-due').value || null,
-        p_categories: checked('cat'), p_assignees: a, p_project: null}))) load();
+        p_categories: checked('cat'), p_assignees: a, p_project: $('t-proj').value || null}))) load();
   }
   if (act === 'status' && await ok(sb.rpc('set_my_status', {p_task: id, p_status: s}))) load();
   if (act === 'notes') {
@@ -155,7 +221,29 @@ app.addEventListener('click', async e => {
       ${others().map(u => `<option value="${u.id}">${esc(u.full_name)}</option>`).join('')}</select>
       <button data-act="doshare" data-id="${id}" class="bg-slate-700 text-white rounded px-3">Share</button></div>`;
   }
+  if (act === 'tab') { S.tab = id; return render(); }
+  if (act === 'newproj') return ($('pform').innerHTML = box(`<input id="p-name" placeholder="Project name" class="w-full border rounded p-2 mb-2">
+    <input id="p-desc" placeholder="Description (optional)" class="w-full border rounded p-2 mb-2"><p class="text-sm font-medium">Team members</p>
+    <div class="flex flex-wrap gap-3 text-sm">${S.people.filter(u => u.id !== S.me.id).map(u => `<label><input type="checkbox" name="pmem" value="${u.id}"> ${esc(u.full_name)}</label>`).join('')}</div>
+    <button data-act="mkproj" class="mt-3 bg-indigo-600 text-white rounded px-3 py-1">Create project</button>`));
+  if (act === 'mkproj') {
+    const name = $('p-name').value.trim(); if (!name) return alert('Project name is required');
+    const {data, error} = await sb.from('projects').insert({name, description: $('p-desc').value}).select().single();
+    if (error) return alert(error.message);
+    const m = checked('pmem').map(u => ({project_id: data.id, user_id: u}));
+    if (!m.length || await ok(sb.from('project_members').insert(m))) load();
+  }
+  if (act === 'addmem' && await ok(sb.from('project_members').insert({project_id: id, user_id: $('pm-' + id).value}))) load();
+  if (act === 'csv') dl([['Title', 'Status', 'Created', 'Due', 'Overdue', 'Long-term', 'Project', 'Categories', 'People'],
+    ...S.tasks.filter(flt).map(t => [t.title, ST[t.status][0], t.created_on, t.due_date, t.is_overdue ? 'Yes' : 'No', t.is_long_term ? 'Yes' : 'No', pname(t.project_id),
+      (t.category_ids || []).map(c => (S.cats.find(x => x.id === c) || {}).name).join('; '), S.asg.filter(a => a.task_id === t.id).map(a => who(a.user_id)).join('; ')])], 'dfa-orbit-tasks.csv');
+  if (act === 'csvw') { const {weeks} = statsData(), K = Object.keys(ST);
+    dl([['Week of', ...K.map(k => ST[k][0])], ...Object.keys(weeks).sort().map(w => [w, ...K.map(k => weeks[w][k])])], 'dfa-orbit-weekly.csv'); }
   if (act === 'doshare' && await ok(sb.rpc('share_task', {p_task: id, p_user: $('sh-' + id).value}))) load();
+});
+app.addEventListener('change', e => {
+  if (e.target.id === 'f-emp') S.fEmp = e.target.value; else if (e.target.id === 'f-proj') S.fProj = e.target.value; else return;
+  render();
 });
 load();
 </script></body></html>
